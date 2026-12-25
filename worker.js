@@ -64,7 +64,7 @@ export default {
       if (path === "/" || path === "/health") {
         return ok({
           service: "folder-search",
-          version: "1.2.0",
+          version: "1.3.0",
           types: [...SUPPORTED],
           endpoint: "/v1/search?type=&q=&limit=15",
         });
@@ -106,7 +106,7 @@ async function handleSearch(url, request, ctx) {
   }
 
   const cacheKey = new Request(
-    `https://folder-search.cache/v1.2.1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
+    `https://folder-search.cache/v1.3.3/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
     { method: "GET" }
   );
 
@@ -169,18 +169,19 @@ async function handleSearch(url, request, ctx) {
         break;
       case "games":
         items = await searchGames(q, limit);
-        sourceTag = "steam";
+        sourceTag = "steam+psn+ios";
         break;
       case "football":
         items = await searchFootball(q, limit);
-        sourceTag = "thesportsdb";
+        sourceTag = "espn";
         break;
       default:
         items = [];
     }
   } catch (e) {
-    console.error("source failed", type, e && e.message);
-    return err("source_failed", "Upstream search failed", 502);
+    console.error("source failed", type, e && e.message, e && e.stack);
+    // Soft-fail: empty list is better UX than a hard 502 for search
+    items = [];
   }
 
   // If every source soft-failed we still return empty data (ok:true) rather than 502
@@ -680,121 +681,243 @@ async function searchYoutubers(q, limit) {
 /* ───────────────────── Games (Steam Store) ───────────────────── */
 
 async function searchGames(q, limit) {
-  let data = null;
+  // Multi-platform: Steam (PC) + PlayStation + iOS/mobile
+  const mapped = [];
+  const per = Math.min(Math.max(limit, 5), 12);
+
+  // 1) Steam
   try {
-    data = await fetchJson(
+    const steam = await fetchJson(
       `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(q)}&l=english&cc=US`,
-      { timeout: 7000 }
+      { timeout: 6500 }
     );
+    for (const g of (steam && steam.items) || []) {
+      const name = clean(g.name);
+      if (!name) continue;
+      const price =
+        g.price && g.price.final != null
+          ? (g.price.final / 100).toFixed(2) + " " + (g.price.currency || "")
+          : "";
+      mapped.push({
+        key: `steam:app:${g.id}`,
+        title: name,
+        sub: "PC · Steam",
+        img: g.tiny_image || g.small_capsule || "",
+        preview: "",
+        info: [price, g.metascore ? `Metascore ${g.metascore}` : ""].filter(Boolean).join(" · "),
+        link: `https://store.steampowered.com/app/${g.id}/`,
+        _score: 3 + relevanceBoost(q, name, ""),
+        _norm: normKey(name, "pc"),
+      });
+    }
   } catch (e) {
-    console.error("steam failed", e && e.message);
-    return [];
+    console.error("steam", e && e.message);
   }
 
-  const out = [];
-  for (const g of (data && data.items) || []) {
-    const name = clean(g.name);
-    if (!name) continue;
-    const price =
-      g.price && g.price.final != null
-        ? (g.price.final / 100).toFixed(2) + " " + (g.price.currency || "")
-        : "";
-    out.push({
-      key: `steam:app:${g.id}`,
-      title: name,
-      sub: clean(g.type) || "game",
-      img: g.tiny_image || g.small_capsule || "",
-      preview: "",
-      info: [price, g.metascore ? `Metascore ${g.metascore}` : ""].filter(Boolean).join(" · "),
-      link: `https://store.steampowered.com/app/${g.id}/`,
-      _score: 2 + relevanceBoost(q, name, ""),
-      _norm: normKey(name, ""),
-    });
+  // 2) PlayStation Store
+  try {
+    const psn = await fetchJson(
+      `https://store.playstation.com/store/api/chihiro/00_09_000/tumbler/US/en/999/${encodeURIComponent(
+        q
+      )}?suggested_size=${per}&mode=game`,
+      {
+        timeout: 7000,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (PlayStation 5 5.00) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+          Accept: "application/json",
+        },
+      }
+    );
+    for (const x of (psn && psn.links) || []) {
+      const name = clean(x.name);
+      if (!name) continue;
+      const plats = x.playable_platform || [];
+      const platStr = Array.isArray(plats) && plats.length ? plats.join(" · ") : "PlayStation";
+      const imgs = x.images || [];
+      let img = "";
+      for (const im of imgs) {
+        if (im && im.url) {
+          img = im.url;
+          if (String(im.type || "").toLowerCase().includes("poster")) break;
+        }
+      }
+      if (!img && imgs[0]) img = imgs[0].url || "";
+      mapped.push({
+        key: `psn:game:${x.id || name}`,
+        title: name,
+        sub: platStr,
+        img,
+        preview: "",
+        info: "PlayStation Store",
+        link: x.id
+          ? `https://store.playstation.com/en-us/product/${encodeURIComponent(x.id)}`
+          : `https://store.playstation.com/en-us/search/${encodeURIComponent(q)}`,
+        _score: 3 + relevanceBoost(q, name, ""),
+        _norm: normKey(name, "ps"),
+      });
+    }
+  } catch (e) {
+    console.error("psn", e && e.message);
   }
-  return dedupeAndRank(out, limit);
+
+  // 3) iOS / mobile games via iTunes
+  try {
+    const ios = await itunesSearch({
+      term: q,
+      media: "software",
+      entity: "software",
+      limit: per,
+    });
+    for (const r of (ios && ios.results) || []) {
+      const genre = String(r.primaryGenreName || "").toLowerCase();
+      if (genre && !genre.includes("game")) continue;
+      const name = clean(r.trackName);
+      if (!name) continue;
+      mapped.push({
+        key: `itunes:app:${r.trackId}`,
+        title: name,
+        sub: [clean(r.primaryGenreName) || "Mobile", clean(r.artistName)].filter(Boolean).join(" · "),
+        img: r.artworkUrl512 || artwork(r.artworkUrl100, 512) || "",
+        preview: "",
+        info: [
+          r.averageUserRating ? `★ ${Number(r.averageUserRating).toFixed(1)}` : "",
+          r.formattedPrice,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        link: r.trackViewUrl || "",
+        _score: 2 + relevanceBoost(q, name, r.artistName),
+        _norm: normKey(name, "ios"),
+      });
+    }
+  } catch (e) {
+    console.error("ios games", e && e.message);
+  }
+
+  return dedupeAndRank(mapped, limit);
 }
 
-/* ───────────────────── Football (TheSportsDB teams + players) ───────────────────── */
+/* ───────────────────── Football (ESPN + Wikipedia) ───────────────────── */
 
 async function searchFootball(q, limit) {
-  const key = "123"; // public test key
-  const sportsHeaders = {
+  // ESPN teams (with crest logos) + players. Wikipedia fallback with real images.
+  const ua = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
+    Referer: "https://www.espn.com/",
+    Origin: "https://www.espn.com",
   };
 
   const [teamsRes, playersRes] = await Promise.all([
     fetchJson(
-      `https://www.thesportsdb.com/api/v1/json/${key}/searchteams.php?t=${encodeURIComponent(q)}`,
-      { headers: sportsHeaders, timeout: 8000 }
+      `https://site.web.api.espn.com/apis/common/v3/search?query=${encodeURIComponent(
+        q
+      )}&limit=${Math.max(limit, 8)}&type=team`,
+      { headers: ua, timeout: 8000 }
     ).catch(() => null),
     fetchJson(
-      `https://www.thesportsdb.com/api/v1/json/${key}/searchplayers.php?p=${encodeURIComponent(q)}`,
-      { headers: sportsHeaders, timeout: 8000 }
+      `https://site.web.api.espn.com/apis/common/v3/search?query=${encodeURIComponent(
+        q
+      )}&limit=${Math.max(limit, 8)}&type=player`,
+      { headers: ua, timeout: 8000 }
     ).catch(() => null),
   ]);
 
   const mapped = [];
 
-  for (const t of (teamsRes && teamsRes.teams) || []) {
-    if (t.strSport && t.strSport.toLowerCase() !== "soccer") continue;
+  for (const t of (teamsRes && teamsRes.items) || []) {
+    const sport = String(t.sport || "").toLowerCase();
+    if (sport && sport !== "soccer") continue;
+    const id = t.id;
+    const name = clean(t.displayName || t.name);
+    if (!name || !id) continue;
+    const league =
+      (t.league && (t.league.name || t.league.abbreviation || t.league.slug)) ||
+      t.defaultLeagueSlug ||
+      "";
     mapped.push({
-      key: `tsdb:team:${t.idTeam}`,
-      title: clean(t.strTeam),
-      sub: [clean(t.strLeague), clean(t.strCountry)].filter(Boolean).join(" · "),
-      img: t.strBadge || t.strLogo || t.strFanart1 || "",
+      key: `espn:team:${id}`,
+      title: name,
+      sub: [clean(String(league)), "Club"].filter(Boolean).join(" · "),
+      img: `https://a.espncdn.com/i/teamlogos/soccer/500/${id}.png`,
       preview: "",
-      info: [t.intFormedYear, t.strStadium].filter(Boolean).join(" · "),
-      link: t.strWebsite
-        ? t.strWebsite.startsWith("http")
-          ? t.strWebsite
-          : `https://${t.strWebsite}`
-        : `https://www.thesportsdb.com/team/${t.idTeam}`,
-      _score: 3 + relevanceBoost(q, t.strTeam, t.strLeague),
-      _norm: normKey(t.strTeam, "team"),
+      info: clean(t.location) || "Football",
+      link: `https://www.espn.com/soccer/team/_/id/${id}`,
+      _score: 5 + relevanceBoost(q, name, String(league)),
+      _norm: normKey(name, "team"),
     });
   }
 
-  for (const p of (playersRes && playersRes.player) || []) {
-    if (p.strSport && !/soccer|football/i.test(p.strSport)) continue;
+  for (const p of (playersRes && playersRes.items) || []) {
+    const sport = String(p.sport || "").toLowerCase();
+    if (sport && sport !== "soccer") continue;
+    const id = p.id;
+    const name = clean(p.displayName || p.shortName);
+    if (!name || !id) continue;
+    const teamRel = (p.teamRelationships || [])[0] || {};
+    const teamName = clean(teamRel.displayName || teamRel.name || "");
+    const pos = clean(
+      typeof p.position === "string"
+        ? p.position
+        : (p.position && (p.position.abbreviation || p.position.displayName)) || ""
+    );
+    const teamId = teamRel.id || teamRel.teamId;
+    const img = teamId ? `https://a.espncdn.com/i/teamlogos/soccer/500/${teamId}.png` : "";
     mapped.push({
-      key: `tsdb:player:${p.idPlayer}`,
-      title: clean(p.strPlayer),
-      sub: [clean(p.strTeam), clean(p.strPosition)].filter(Boolean).join(" · "),
-      img: p.strCutout || p.strThumb || p.strRender || "",
+      key: `espn:player:${id}`,
+      title: name,
+      sub: [teamName, pos].filter(Boolean).join(" · ") || "Player",
+      img,
       preview: "",
-      info: [p.strNationality, p.dateBorn ? String(p.dateBorn).slice(0, 4) : ""]
-        .filter(Boolean)
-        .join(" · "),
-      link: `https://www.thesportsdb.com/player/${p.idPlayer}`,
-      _score: 3 + relevanceBoost(q, p.strPlayer, p.strTeam),
-      _norm: normKey(p.strPlayer, "player"),
+      info:
+        [p.citizenshipCountry || p.flag, p.jersey ? `#${p.jersey}` : ""].filter(Boolean).join(" · ") ||
+        "Football",
+      link: `https://www.espn.com/soccer/player/_/id/${id}`,
+      _score: 5 + relevanceBoost(q, name, teamName),
+      _norm: normKey(name, "player"),
     });
   }
 
-  // Fallback when SportsDB is blocked from CF egress
+  // Wikipedia with images (SVG crests resolved via Special:FilePath)
   if (mapped.length === 0) {
     try {
-      const wiki = await fetchJson(
-        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-          q
-        )}&format=json&srlimit=${limit}&origin=*`,
-        { timeout: 6000 }
+      // Prefer club/player pages; try plain q first for better ranking, then refine
+      const wikiQ = /\b(fc|f\.c|united|city|rovers|haaland|messi|ronaldo)\b/i.test(q)
+        ? q
+        : `${q} F.C. OR football club OR footballer`;
+      const wikiSearch = await fetchJson(
+        `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+          wikiQ
+        )}&gsrlimit=${limit}&prop=pageimages|pageprops|info&inprop=url&piprop=thumbnail|name&pithumbsize=500&format=json&origin=*`,
+        { timeout: 8000 }
       );
-      for (const s of (wiki && wiki.query && wiki.query.search) || []) {
-        const title = clean(s.title);
+      const pages = (wikiSearch && wikiSearch.query && wikiSearch.query.pages) || {};
+      for (const p of Object.values(pages)) {
+        const title = clean(p.title);
         if (!title) continue;
+        let img = (p.thumbnail && p.thumbnail.source) || "";
+        const pageImage =
+          p.pageimage || (p.pageprops && (p.pageprops.page_image || p.pageprops.page_image_free));
+        if (!img && pageImage) {
+          img = `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(
+            pageImage
+          )}?width=500`;
+        }
+        // Rank club/player pages higher than generic
+        let boost = 1;
+        if (/\bF\.?C\.?\b|football|soccer|United|City|Rovers|footballer/i.test(title)) boost = 3;
         mapped.push({
-          key: `wiki:page:${s.pageid}`,
+          key: `wiki:page:${p.pageid}`,
           title,
-          sub: "Wikipedia",
-          img: "",
+          sub: "Football",
+          img,
           preview: "",
-          info: clean((s.snippet || "").replace(/<[^>]+>/g, " ")).slice(0, 80),
-          link: `https://en.wikipedia.org/?curid=${s.pageid}`,
-          _score: 1 + relevanceBoost(q, title, ""),
+          info: "",
+          link: p.fullurl || `https://en.wikipedia.org/?curid=${p.pageid}`,
+          _score: boost + relevanceBoost(q, title, ""),
           _norm: normKey(title, "wiki"),
         });
       }

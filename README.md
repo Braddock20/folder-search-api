@@ -1,7 +1,7 @@
 # Folder Search API
 
 **Base URL:** `https://folder-search.talesapi.workers.dev`  
-**Version:** 1.2.0  
+**Version:** 1.3.0  
 **Auth:** none  
 **CORS:** open (`*`) — works from any web/mobile client
 
@@ -19,7 +19,7 @@ Service metadata.
 {
   "ok": true,
   "service": "folder-search",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "types": ["music", "albums", "..."],
   "endpoint": "/v1/search?type=&q=&limit=15"
 }
@@ -125,8 +125,8 @@ Soft failures (one source down) return `ok: true` with whatever results remain, 
 | `comics`    | Open Library (`subject:comics`)  | |
 | `movies`    | OMDb + iTunes                    | IMDb links |
 | `youtubers` | Piped (multi-instance)           | Channel search, subscriber counts |
-| `games`     | Steam Store API                  | |
-| `football`  | TheSportsDB → Wikipedia fallback | Teams & players (soccer). Images best-effort |
+| `games`     | Steam + PlayStation + iTunes     | PC, PS, mobile/iOS |
+| `football`  | ESPN → Wikipedia (with images)   | Clubs & players; crest/photos when available |
 | `board`     | —                                | Stub — always `data: []` for now |
 
 ---
