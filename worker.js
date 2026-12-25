@@ -106,7 +106,7 @@ async function handleSearch(url, request, ctx) {
   }
 
   const cacheKey = new Request(
-    `https://folder-search.cache/v1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
+    `https://folder-search.cache/v1.1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
     { method: "GET" }
   );
 
