@@ -45,7 +45,7 @@ const SUPPORTED = new Set([
   "football",
 ]);
 
-const STUB_TYPES = new Set(["movies", "youtubers", "games", "board", "football"]);
+const STUB_TYPES = new Set(["board"]); // remaining stub
 
 export default {
   async fetch(request, env, ctx) {
@@ -64,7 +64,7 @@ export default {
       if (path === "/" || path === "/health") {
         return ok({
           service: "folder-search",
-          version: "1.1.0",
+          version: "1.2.0",
           types: [...SUPPORTED],
           endpoint: "/v1/search?type=&q=&limit=15",
         });
@@ -106,7 +106,7 @@ async function handleSearch(url, request, ctx) {
   }
 
   const cacheKey = new Request(
-    `https://folder-search.cache/v1.1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
+    `https://folder-search.cache/v1.2.1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
     { method: "GET" }
   );
 
@@ -158,6 +158,22 @@ async function handleSearch(url, request, ctx) {
       case "comics":
         items = await searchBooks(q, limit, true);
         sourceTag = "openlibrary";
+        break;
+      case "movies":
+        items = await searchMovies(q, limit);
+        sourceTag = "omdb+itunes";
+        break;
+      case "youtubers":
+        items = await searchYoutubers(q, limit);
+        sourceTag = "piped";
+        break;
+      case "games":
+        items = await searchGames(q, limit);
+        sourceTag = "steam";
+        break;
+      case "football":
+        items = await searchFootball(q, limit);
+        sourceTag = "thesportsdb";
         break;
       default:
         items = [];
@@ -558,6 +574,236 @@ async function searchBooks(q, limit, comicsOnly) {
     });
   }
   return out.slice(0, limit);
+}
+
+/* ───────────────────── Movies (OMDb + iTunes) ───────────────────── */
+
+async function searchMovies(q, limit) {
+  const [omdb, itunes] = await Promise.all([
+    fetchJson(
+      `https://www.omdbapi.com/?s=${encodeURIComponent(q)}&type=movie&apikey=trilogy`
+    ).catch(() => null),
+    itunesSearch({ term: q, media: "movie", entity: "movie", limit }).catch(() => null),
+  ]);
+
+  const mapped = [];
+
+  if (omdb && omdb.Response === "True" && Array.isArray(omdb.Search)) {
+    for (const m of omdb.Search) {
+      const poster = m.Poster && m.Poster !== "N/A" ? m.Poster : "";
+      mapped.push({
+        key: `omdb:movie:${m.imdbID}`,
+        title: clean(m.Title),
+        sub: clean(m.Year),
+        img: poster,
+        preview: "",
+        info: clean(m.Type) || "movie",
+        link: m.imdbID ? `https://www.imdb.com/title/${m.imdbID}/` : "",
+        _score: 3 + relevanceBoost(q, m.Title, ""),
+        _norm: normKey(m.Title, m.Year),
+      });
+    }
+  }
+
+  if (itunes && Array.isArray(itunes.results)) {
+    for (const m of itunes.results) {
+      mapped.push({
+        key: `itunes:movie:${m.trackId || m.collectionId}`,
+        title: clean(m.trackName || m.collectionName),
+        sub: clean(m.artistName) || (m.releaseDate ? m.releaseDate.slice(0, 4) : ""),
+        img: artwork(m.artworkUrl100, 600),
+        preview: m.previewUrl || "",
+        info: [m.contentAdvisoryRating, m.primaryGenreName].filter(Boolean).join(" · "),
+        link: m.trackViewUrl || m.collectionViewUrl || "",
+        _score: 2 + relevanceBoost(q, m.trackName || m.collectionName, m.artistName),
+        _norm: normKey(m.trackName || m.collectionName, m.releaseDate ? m.releaseDate.slice(0, 4) : ""),
+      });
+    }
+  }
+
+  return dedupeAndRank(mapped, limit);
+}
+
+/* ───────────────────── YouTubers (Piped channel search) ───────────────────── */
+
+const PIPED_HOSTS = [
+  "https://api.piped.private.coffee",
+  "https://pipedapi.adminforge.de",
+  "https://pipedapi.ducks.party",
+];
+
+async function searchYoutubers(q, limit) {
+  let data = null;
+  for (const host of PIPED_HOSTS) {
+    try {
+      data = await fetchJson(
+        `${host}/search?q=${encodeURIComponent(q)}&filter=channels`,
+        { timeout: 5500 }
+      );
+      if (data && (Array.isArray(data) ? data.length : (data.items || []).length)) break;
+    } catch (_) {
+      /* try next instance */
+    }
+  }
+
+  const items = Array.isArray(data) ? data : (data && data.items) || [];
+  const out = [];
+  for (const c of items) {
+    if ((c.type && c.type !== "channel") && !c.uploaderUrl && !c.url) continue;
+    const name = clean(c.name || c.title || c.uploader || "");
+    if (!name) continue;
+    const url = c.url || c.uploaderUrl || "";
+    const channelId =
+      (url.match(/\/channel\/([^/?]+)/) || [])[1] ||
+      (url.match(/\/c\/([^/?]+)/) || [])[1] ||
+      name.replace(/\s+/g, "");
+    const thumb =
+      c.thumbnail ||
+      (Array.isArray(c.thumbnails) && c.thumbnails[0] && (c.thumbnails[0].url || c.thumbnails[0])) ||
+      "";
+    out.push({
+      key: `yt:channel:${channelId}`,
+      title: name,
+      sub: c.subscribers != null ? formatFans(Number(c.subscribers)) + " subs" : clean(c.description || "").slice(0, 60),
+      img: typeof thumb === "string" ? thumb : "",
+      preview: "",
+      info: "YouTube",
+      link: url.startsWith("http") ? url : url ? `https://www.youtube.com${url}` : `https://www.youtube.com/results?search_query=${encodeURIComponent(name)}`,
+      _score: 2 + relevanceBoost(q, name, ""),
+      _norm: normKey(name, ""),
+    });
+    if (out.length >= limit) break;
+  }
+  return dedupeAndRank(out, limit);
+}
+
+/* ───────────────────── Games (Steam Store) ───────────────────── */
+
+async function searchGames(q, limit) {
+  let data = null;
+  try {
+    data = await fetchJson(
+      `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(q)}&l=english&cc=US`,
+      { timeout: 7000 }
+    );
+  } catch (e) {
+    console.error("steam failed", e && e.message);
+    return [];
+  }
+
+  const out = [];
+  for (const g of (data && data.items) || []) {
+    const name = clean(g.name);
+    if (!name) continue;
+    const price =
+      g.price && g.price.final != null
+        ? (g.price.final / 100).toFixed(2) + " " + (g.price.currency || "")
+        : "";
+    out.push({
+      key: `steam:app:${g.id}`,
+      title: name,
+      sub: clean(g.type) || "game",
+      img: g.tiny_image || g.small_capsule || "",
+      preview: "",
+      info: [price, g.metascore ? `Metascore ${g.metascore}` : ""].filter(Boolean).join(" · "),
+      link: `https://store.steampowered.com/app/${g.id}/`,
+      _score: 2 + relevanceBoost(q, name, ""),
+      _norm: normKey(name, ""),
+    });
+  }
+  return dedupeAndRank(out, limit);
+}
+
+/* ───────────────────── Football (TheSportsDB teams + players) ───────────────────── */
+
+async function searchFootball(q, limit) {
+  const key = "123"; // public test key
+  const sportsHeaders = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+  };
+
+  const [teamsRes, playersRes] = await Promise.all([
+    fetchJson(
+      `https://www.thesportsdb.com/api/v1/json/${key}/searchteams.php?t=${encodeURIComponent(q)}`,
+      { headers: sportsHeaders, timeout: 8000 }
+    ).catch(() => null),
+    fetchJson(
+      `https://www.thesportsdb.com/api/v1/json/${key}/searchplayers.php?p=${encodeURIComponent(q)}`,
+      { headers: sportsHeaders, timeout: 8000 }
+    ).catch(() => null),
+  ]);
+
+  const mapped = [];
+
+  for (const t of (teamsRes && teamsRes.teams) || []) {
+    if (t.strSport && t.strSport.toLowerCase() !== "soccer") continue;
+    mapped.push({
+      key: `tsdb:team:${t.idTeam}`,
+      title: clean(t.strTeam),
+      sub: [clean(t.strLeague), clean(t.strCountry)].filter(Boolean).join(" · "),
+      img: t.strBadge || t.strLogo || t.strFanart1 || "",
+      preview: "",
+      info: [t.intFormedYear, t.strStadium].filter(Boolean).join(" · "),
+      link: t.strWebsite
+        ? t.strWebsite.startsWith("http")
+          ? t.strWebsite
+          : `https://${t.strWebsite}`
+        : `https://www.thesportsdb.com/team/${t.idTeam}`,
+      _score: 3 + relevanceBoost(q, t.strTeam, t.strLeague),
+      _norm: normKey(t.strTeam, "team"),
+    });
+  }
+
+  for (const p of (playersRes && playersRes.player) || []) {
+    if (p.strSport && !/soccer|football/i.test(p.strSport)) continue;
+    mapped.push({
+      key: `tsdb:player:${p.idPlayer}`,
+      title: clean(p.strPlayer),
+      sub: [clean(p.strTeam), clean(p.strPosition)].filter(Boolean).join(" · "),
+      img: p.strCutout || p.strThumb || p.strRender || "",
+      preview: "",
+      info: [p.strNationality, p.dateBorn ? String(p.dateBorn).slice(0, 4) : ""]
+        .filter(Boolean)
+        .join(" · "),
+      link: `https://www.thesportsdb.com/player/${p.idPlayer}`,
+      _score: 3 + relevanceBoost(q, p.strPlayer, p.strTeam),
+      _norm: normKey(p.strPlayer, "player"),
+    });
+  }
+
+  // Fallback when SportsDB is blocked from CF egress
+  if (mapped.length === 0) {
+    try {
+      const wiki = await fetchJson(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+          q
+        )}&format=json&srlimit=${limit}&origin=*`,
+        { timeout: 6000 }
+      );
+      for (const s of (wiki && wiki.query && wiki.query.search) || []) {
+        const title = clean(s.title);
+        if (!title) continue;
+        mapped.push({
+          key: `wiki:page:${s.pageid}`,
+          title,
+          sub: "Wikipedia",
+          img: "",
+          preview: "",
+          info: clean((s.snippet || "").replace(/<[^>]+>/g, " ")).slice(0, 80),
+          link: `https://en.wikipedia.org/?curid=${s.pageid}`,
+          _score: 1 + relevanceBoost(q, title, ""),
+          _norm: normKey(title, "wiki"),
+        });
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  return dedupeAndRank(mapped, limit);
 }
 
 /* ───────────────────── Shared helpers ───────────────────── */
