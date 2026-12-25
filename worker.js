@@ -12,6 +12,7 @@
  *  - Clean error envelope, never leak upstream noise
  *  - Deduplication + quality ranking when combining sources
  *  - Stable keys so "Add to folder" is idempotent
+ *  - Graceful degradation: if one source dies, others still return
  */
 
 const CORS = {
@@ -24,7 +25,7 @@ const CORS = {
 
 const MAX_LIMIT = 15;
 const DEFAULT_LIMIT = 15;
-const UPSTREAM_TIMEOUT_MS = 6500;
+const UPSTREAM_TIMEOUT_MS = 7000;
 const CACHE_TTL_SECONDS = 300; // 5 min
 
 const SUPPORTED = new Set([
@@ -44,7 +45,6 @@ const SUPPORTED = new Set([
   "football",
 ]);
 
-// Types that intentionally return empty until a solid source is wired
 const STUB_TYPES = new Set(["movies", "youtubers", "games", "board", "football"]);
 
 export default {
@@ -64,7 +64,7 @@ export default {
       if (path === "/" || path === "/health") {
         return ok({
           service: "folder-search",
-          version: "1.0.0",
+          version: "1.1.0",
           types: [...SUPPORTED],
           endpoint: "/v1/search?type=&q=&limit=15",
         });
@@ -105,7 +105,6 @@ async function handleSearch(url, request, ctx) {
     return ok({ data: [] }, { "X-Source": "stub" });
   }
 
-  // Cache key ignores trailing whitespace / order of params
   const cacheKey = new Request(
     `https://folder-search.cache/v1/search?type=${type}&q=${encodeURIComponent(q.toLowerCase())}&limit=${limit}`,
     { method: "GET" }
@@ -130,7 +129,7 @@ async function handleSearch(url, request, ctx) {
         break;
       case "albums":
         items = await searchAlbums(q, limit);
-        sourceTag = "itunes";
+        sourceTag = "itunes+deezer";
         break;
       case "podcasts":
         items = await searchPodcasts(q, limit);
@@ -146,11 +145,11 @@ async function handleSearch(url, request, ctx) {
         break;
       case "anime":
         items = await searchAnime(q, limit);
-        sourceTag = "jikan";
+        sourceTag = "anilist+kitsu";
         break;
       case "manga":
         items = await searchManga(q, limit);
-        sourceTag = "jikan";
+        sourceTag = "anilist+kitsu";
         break;
       case "books":
         items = await searchBooks(q, limit, false);
@@ -164,12 +163,12 @@ async function handleSearch(url, request, ctx) {
         items = [];
     }
   } catch (e) {
-    console.error("source failed", type, e);
+    console.error("source failed", type, e && e.message);
     return err("source_failed", "Upstream search failed", 502);
   }
 
-  // Hard cap
-  items = items.slice(0, limit);
+  // If every source soft-failed we still return empty data (ok:true) rather than 502
+  items = (items || []).slice(0, limit);
 
   const body = JSON.stringify({ ok: true, data: items });
   const response = new Response(body, {
@@ -183,24 +182,19 @@ async function handleSearch(url, request, ctx) {
     },
   });
 
-  // Store in CF edge cache (non-blocking)
   ctx.waitUntil(cache.put(cacheKey, response.clone()));
-
   return response;
 }
 
 /* ───────────────────── Music (iTunes + Deezer) ───────────────────── */
 
 async function searchMusic(q, limit) {
-  const [itunes, deezer] = await Promise.all([
-    fetchJson(
-      `https://itunes.apple.com/search?media=music&entity=song&term=${encodeURIComponent(q)}&limit=${limit}`,
-      { timeout: UPSTREAM_TIMEOUT_MS }
-    ).catch(() => null),
-    fetchJson(
-      `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=${limit}`,
-      { timeout: UPSTREAM_TIMEOUT_MS }
-    ).catch(() => null),
+  // Deezer: try quoted phrase first for precision, fall back to plain
+  const deezerQ = `"${q}"`;
+  const [itunes, deezerQuoted, deezerPlain] = await Promise.all([
+    itunesSearch({ term: q, media: "music", entity: "song", limit }),
+    fetchJson(`https://api.deezer.com/search?q=${encodeURIComponent(deezerQ)}&limit=${limit}`).catch(() => null),
+    fetchJson(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=${limit}`).catch(() => null),
   ]);
 
   const mapped = [];
@@ -218,28 +212,30 @@ async function searchMusic(q, limit) {
           .filter(Boolean)
           .join(" · "),
         link: t.trackViewUrl || t.collectionViewUrl || "",
-        _score: 2, // prefer iTunes for richer artwork + stable ids
+        _score: 3 + relevanceBoost(q, t.trackName, t.artistName),
         _norm: normKey(t.trackName, t.artistName),
       });
     }
   }
 
-  if (deezer && Array.isArray(deezer.data)) {
-    for (const t of deezer.data) {
-      mapped.push({
-        key: `deezer:track:${t.id}`,
-        title: clean(t.title),
-        sub: clean(t.artist && t.artist.name),
-        img: (t.album && (t.album.cover_xl || t.album.cover_big || t.album.cover_medium)) || "",
-        preview: t.preview || "",
-        info: [t.album && t.album.title ? clean(t.album.title) : "", formatDuration(t.duration)]
-          .filter(Boolean)
-          .join(" · "),
-        link: t.link || (t.album && t.album.link) || "",
-        _score: 1,
-        _norm: normKey(t.title, t.artist && t.artist.name),
-      });
-    }
+  const deezerData = (deezerQuoted && deezerQuoted.data && deezerQuoted.data.length)
+    ? deezerQuoted.data
+    : (deezerPlain && deezerPlain.data) || [];
+
+  for (const t of deezerData) {
+    mapped.push({
+      key: `deezer:track:${t.id}`,
+      title: clean(t.title),
+      sub: clean(t.artist && t.artist.name),
+      img: (t.album && (t.album.cover_xl || t.album.cover_big || t.album.cover_medium)) || "",
+      preview: t.preview || "",
+      info: [t.album && t.album.title ? clean(t.album.title) : "", formatDuration(t.duration)]
+        .filter(Boolean)
+        .join(" · "),
+      link: t.link || "",
+      _score: 2 + relevanceBoost(q, t.title, t.artist && t.artist.name),
+      _norm: normKey(t.title, t.artist && t.artist.name),
+    });
   }
 
   return dedupeAndRank(mapped, limit);
@@ -248,37 +244,89 @@ async function searchMusic(q, limit) {
 /* ───────────────────── Albums ───────────────────── */
 
 async function searchAlbums(q, limit) {
-  const data = await fetchJson(
-    `https://itunes.apple.com/search?media=music&entity=album&term=${encodeURIComponent(q)}&limit=${limit}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
-  );
-  const out = [];
-  for (const a of data.results || []) {
-    if (a.collectionType !== "Album" && a.wrapperType !== "collection") continue;
-    out.push({
-      key: `itunes:album:${a.collectionId}`,
-      title: clean(a.collectionName),
-      sub: clean(a.artistName),
-      img: artwork(a.artworkUrl100, 600),
+  const [itunes, deezer, deezerQuoted] = await Promise.all([
+    itunesSearch({ term: q, media: "music", entity: "album", limit }),
+    fetchJson(`https://api.deezer.com/search/album?q=${encodeURIComponent(q)}&limit=${limit}`).catch(() => null),
+    fetchJson(`https://api.deezer.com/search/album?q=${encodeURIComponent(`"${q}"`)}&limit=${limit}`).catch(() => null),
+  ]);
+
+  const mapped = [];
+
+  if (itunes && Array.isArray(itunes.results)) {
+    for (const a of itunes.results) {
+      if (a.collectionType && a.collectionType !== "Album" && a.wrapperType !== "collection") continue;
+      mapped.push({
+        key: `itunes:album:${a.collectionId}`,
+        title: clean(a.collectionName),
+        sub: clean(a.artistName),
+        img: artwork(a.artworkUrl100, 600),
+        preview: "",
+        info: [a.releaseDate ? a.releaseDate.slice(0, 4) : "", a.trackCount ? `${a.trackCount} tracks` : ""]
+          .filter(Boolean)
+          .join(" · "),
+        link: a.collectionViewUrl || "",
+        _score: 3 + relevanceBoost(q, a.collectionName, a.artistName),
+        _norm: normKey(a.collectionName, a.artistName),
+      });
+    }
+  }
+
+  const deezerAlbums = [
+    ...((deezerQuoted && deezerQuoted.data) || []),
+    ...((deezer && deezer.data) || []),
+  ];
+  const seenDz = new Set();
+  for (const a of deezerAlbums) {
+    if (seenDz.has(a.id)) continue;
+    seenDz.add(a.id);
+    mapped.push({
+      key: `deezer:album:${a.id}`,
+      title: clean(a.title),
+      sub: clean(a.artist && a.artist.name),
+      img: a.cover_xl || a.cover_big || a.cover_medium || "",
       preview: "",
-      info: [a.releaseDate ? a.releaseDate.slice(0, 4) : "", a.trackCount ? `${a.trackCount} tracks` : ""]
+      info: [a.nb_tracks ? `${a.nb_tracks} tracks` : "", a.release_date ? String(a.release_date).slice(0, 4) : ""]
         .filter(Boolean)
         .join(" · "),
-      link: a.collectionViewUrl || "",
+      link: a.link || "",
+      _score: 2 + relevanceBoost(q, a.title, a.artist && a.artist.name),
+      _norm: normKey(a.title, a.artist && a.artist.name),
     });
   }
-  return out.slice(0, limit);
+
+  return dedupeAndRank(mapped, limit);
 }
 
 /* ───────────────────── Podcasts ───────────────────── */
 
 async function searchPodcasts(q, limit) {
-  const data = await fetchJson(
-    `https://itunes.apple.com/search?media=podcast&term=${encodeURIComponent(q)}&limit=${limit}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
-  );
+  // Try entity=podcast first, then media=podcast without entity (broader)
+  let data = await itunesSearch({ term: q, media: "podcast", entity: "podcast", limit });
+  if (!data || !Array.isArray(data.results) || !data.results.length) {
+    data = await itunesSearch({ term: q, media: "podcast", entity: "", limit });
+  }
+  // Last resort: plain term search restricted client-side
+  if (!data || !Array.isArray(data.results) || !data.results.length) {
+    try {
+      data = await fetchJson(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=podcast&limit=${limit}&country=US`,
+        {
+          headers: {
+            "User-Agent": "iTunes/12.12.9 (Windows; Microsoft Windows 10 x64) AppleWebKit/605.1.15",
+            Accept: "*/*",
+          },
+          timeout: 6000,
+        }
+      );
+    } catch (_) {
+      data = null;
+    }
+  }
+
   const out = [];
-  for (const p of data.results || []) {
+  if (!data || !Array.isArray(data.results)) return out;
+  for (const p of data.results) {
+    if (p.kind && p.kind !== "podcast" && p.wrapperType !== "track") continue;
     out.push({
       key: `itunes:podcast:${p.collectionId || p.trackId}`,
       title: clean(p.collectionName || p.trackName),
@@ -292,17 +340,12 @@ async function searchPodcasts(q, limit) {
   return out.slice(0, limit);
 }
 
-/* ───────────────────── Artists (Deezer primary + iTunes fallback) ───────────────────── */
+/* ───────────────────── Artists ───────────────────── */
 
 async function searchArtists(q, limit) {
   const [deezer, itunes] = await Promise.all([
-    fetchJson(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=${limit}`, {
-      timeout: UPSTREAM_TIMEOUT_MS,
-    }).catch(() => null),
-    fetchJson(
-      `https://itunes.apple.com/search?media=music&entity=musicArtist&term=${encodeURIComponent(q)}&limit=${limit}`,
-      { timeout: UPSTREAM_TIMEOUT_MS }
-    ).catch(() => null),
+    fetchJson(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=${limit}`).catch(() => null),
+    itunesSearch({ term: q, media: "music", entity: "musicArtist", limit }),
   ]);
 
   const mapped = [];
@@ -317,7 +360,7 @@ async function searchArtists(q, limit) {
         preview: "",
         info: "",
         link: a.link || "",
-        _score: 2,
+        _score: 3 + relevanceBoost(q, a.name, ""),
         _norm: normKey(a.name, ""),
       });
     }
@@ -329,11 +372,11 @@ async function searchArtists(q, limit) {
         key: `itunes:artist:${a.artistId}`,
         title: clean(a.artistName),
         sub: clean(a.primaryGenreName),
-        img: "", // iTunes artist search rarely returns artwork
+        img: "",
         preview: "",
         info: "",
         link: a.artistLinkUrl || "",
-        _score: 1,
+        _score: 1 + relevanceBoost(q, a.artistName, ""),
         _norm: normKey(a.artistName, ""),
       });
     }
@@ -345,10 +388,7 @@ async function searchArtists(q, limit) {
 /* ───────────────────── TV Series (TVmaze) ───────────────────── */
 
 async function searchSeries(q, limit) {
-  const data = await fetchJson(
-    `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
-  );
+  const data = await fetchJson(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`);
   const out = [];
   for (const row of data || []) {
     const s = row.show;
@@ -368,48 +408,131 @@ async function searchSeries(q, limit) {
   return out.slice(0, limit);
 }
 
-/* ───────────────────── Anime / Manga (Jikan) ───────────────────── */
+/* ───────────────────── Anime / Manga (AniList + Kitsu) ───────────────────── */
 
 async function searchAnime(q, limit) {
-  const data = await fetchJson(
-    `https://api.jikan.moe/v4/anime?sfw=true&q=${encodeURIComponent(q)}&limit=${limit}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
+  const [anilist, kitsu] = await Promise.all([
+    searchAniList(q, limit, "ANIME").catch(() => []),
+    searchKitsu(q, limit, "anime").catch(() => []),
+  ]);
+  return dedupeAndRank(
+    [...(anilist || []).map((x) => ({ ...x, _score: 3 })), ...(kitsu || []).map((x) => ({ ...x, _score: 2 }))],
+    limit
   );
-  return mapJikan(data, "anime", limit);
 }
 
 async function searchManga(q, limit) {
-  const data = await fetchJson(
-    `https://api.jikan.moe/v4/manga?sfw=true&q=${encodeURIComponent(q)}&limit=${limit}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
+  const [anilist, kitsu] = await Promise.all([
+    searchAniList(q, limit, "MANGA").catch(() => []),
+    searchKitsu(q, limit, "manga").catch(() => []),
+  ]);
+  return dedupeAndRank(
+    [...(anilist || []).map((x) => ({ ...x, _score: 3 })), ...(kitsu || []).map((x) => ({ ...x, _score: 2 }))],
+    limit
   );
-  return mapJikan(data, "manga", limit);
 }
 
-function mapJikan(data, kind, limit) {
+async function searchAniList(q, limit, mediaType) {
+  const query = `query ($q: String, $type: MediaType, $perPage: Int) {
+    Page(page: 1, perPage: $perPage) {
+      media(search: $q, type: $type, sort: SEARCH_MATCH) {
+        id
+        title { romaji english native }
+        coverImage { large extraLarge }
+        siteUrl
+        averageScore
+        startDate { year }
+        format
+        genres
+      }
+    }
+  }`;
+
+  const payload = JSON.stringify({
+    query,
+    variables: { q, type: mediaType, perPage: Math.min(limit, 25) },
+  });
+
+  let data = null;
+  try {
+    data = await fetchJson("https://graphql.anilist.co", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: payload,
+      timeout: 8000,
+    });
+  } catch (e) {
+    console.error("anilist failed", e && e.message);
+    return [];
+  }
+
   const out = [];
-  for (const a of (data && data.data) || []) {
-    const img =
-      (a.images && a.images.jpg && (a.images.jpg.large_image_url || a.images.jpg.image_url)) ||
-      (a.images && a.images.webp && a.images.webp.large_image_url) ||
-      "";
+  const list = (data && data.data && data.data.Page && data.data.Page.media) || [];
+  for (const m of list) {
+    const title = clean((m.title && (m.title.english || m.title.romaji || m.title.native)) || "");
+    if (!title) continue;
+    const sub = clean(
+      m.title && m.title.english && m.title.romaji && m.title.english !== m.title.romaji
+        ? m.title.romaji
+        : (m.genres || []).slice(0, 2).join(" · ")
+    );
     out.push({
-      key: `jikan:${kind}:${a.mal_id}`,
-      title: clean(a.title_english || a.title),
-      sub: clean(a.title_japanese || a.title),
-      img,
+      key: `anilist:${mediaType.toLowerCase()}:${m.id}`,
+      title,
+      sub,
+      img: (m.coverImage && (m.coverImage.extraLarge || m.coverImage.large)) || "",
       preview: "",
       info: [
-        a.year || (a.published && a.published.from && String(a.published.from).slice(0, 4)),
-        a.type,
-        a.score ? `★ ${a.score}` : "",
+        m.startDate && m.startDate.year,
+        m.format,
+        m.averageScore ? `★ ${(m.averageScore / 10).toFixed(1)}` : "",
       ]
         .filter(Boolean)
         .join(" · "),
-      link: a.url || "",
+      link: m.siteUrl || "",
+      _norm: normKey(title, ""),
     });
   }
-  return out.slice(0, limit);
+  return out;
+}
+
+async function searchKitsu(q, limit, kind) {
+  // kind = "anime" | "manga"
+  const url = `https://kitsu.io/api/edge/${kind}?filter[text]=${encodeURIComponent(q)}&page[limit]=${limit}`;
+  let data = null;
+  try {
+    data = await fetchJson(url, {
+      headers: { Accept: "application/vnd.api+json" },
+      timeout: 7000,
+    });
+  } catch (e) {
+    console.error("kitsu failed", e && e.message);
+    return [];
+  }
+
+  const out = [];
+  for (const row of (data && data.data) || []) {
+    const a = row.attributes || {};
+    const title = clean(a.canonicalTitle || a.titles?.en || a.titles?.en_jp || "");
+    if (!title) continue;
+    const poster = a.posterImage || {};
+    out.push({
+      key: `kitsu:${kind}:${row.id}`,
+      title,
+      sub: clean(a.titles?.en_jp || a.subtype || ""),
+      img: poster.large || poster.medium || poster.original || "",
+      preview: "",
+      info: [a.startDate ? String(a.startDate).slice(0, 4) : "", a.subtype, a.averageRating ? `★ ${(Number(a.averageRating) / 10).toFixed(1)}` : ""]
+        .filter(Boolean)
+        .join(" · "),
+      link: `https://kitsu.io/${kind}/${row.id}`,
+      _norm: normKey(title, ""),
+    });
+  }
+  return out;
 }
 
 /* ───────────────────── Books / Comics (Open Library) ───────────────────── */
@@ -417,18 +540,15 @@ function mapJikan(data, kind, limit) {
 async function searchBooks(q, limit, comicsOnly) {
   const term = comicsOnly ? `${q} subject:comics` : q;
   const data = await fetchJson(
-    `https://openlibrary.org/search.json?q=${encodeURIComponent(term)}&limit=${limit}`,
-    { timeout: UPSTREAM_TIMEOUT_MS }
+    `https://openlibrary.org/search.json?q=${encodeURIComponent(term)}&limit=${limit}`
   );
   const out = [];
   for (const b of (data && data.docs) || []) {
     const coverId = b.cover_i;
-    const img = coverId
-      ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
-      : "";
+    const img = coverId ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : "";
     const authors = (b.author_name || []).slice(0, 2).join(", ");
     out.push({
-      key: `ol:work:${b.key || b.cover_edition_key || b.edition_key?.[0] || b.title}`,
+      key: `ol:work:${(b.key || b.cover_edition_key || (b.edition_key && b.edition_key[0]) || b.title).replace(/\//g, "_")}`,
       title: clean(b.title),
       sub: clean(authors),
       img,
@@ -442,20 +562,47 @@ async function searchBooks(q, limit, comicsOnly) {
 
 /* ───────────────────── Shared helpers ───────────────────── */
 
-async function fetchJson(url, { timeout = UPSTREAM_TIMEOUT_MS } = {}) {
+async function itunesSearch({ term, media, entity, limit }) {
+  // iTunes is picky about User-Agent and sometimes rate-limits CF edges.
+  const entityPart = entity ? `&entity=${entity}` : "";
+  const url = `https://itunes.apple.com/search?media=${media}${entityPart}&term=${encodeURIComponent(
+    term
+  )}&limit=${limit}&country=US`;
+
+  const attempts = [
+    { "User-Agent": "FolderSearch/1.1 (compatible; +https://talesapi.workers.dev)", Accept: "application/json" },
+    { "User-Agent": "iTunes/12.12.9 (Windows; Microsoft Windows 10 x64) AppleWebKit/605.1.15", Accept: "*/*" },
+    { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", Accept: "*/*" },
+  ];
+
+  for (const headers of attempts) {
+    try {
+      const data = await fetchJson(url, { headers, timeout: 5500 });
+      if (data && Array.isArray(data.results) && data.results.length) return data;
+      if (data && data.resultCount === 0) return data;
+    } catch (_) {
+      /* try next UA */
+    }
+  }
+  return null;
+}
+
+async function fetchJson(url, opts = {}) {
+  const { timeout = UPSTREAM_TIMEOUT_MS, method = "GET", headers = {}, body } = opts;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
     const res = await fetch(url, {
+      method,
       signal: ctrl.signal,
       headers: {
         Accept: "application/json",
-        "User-Agent": "FolderSearch/1.0 (+https://talesapi.workers.dev)",
+        "User-Agent": "FolderSearch/1.1 (+https://talesapi.workers.dev)",
+        ...headers,
       },
+      body,
     });
-    if (!res.ok) {
-      throw new Error(`upstream ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`upstream ${res.status}`);
     return await res.json();
   } finally {
     clearTimeout(timer);
@@ -463,7 +610,6 @@ async function fetchJson(url, { timeout = UPSTREAM_TIMEOUT_MS } = {}) {
 }
 
 function dedupeAndRank(items, limit) {
-  // Prefer higher _score, then keep first occurrence of a normalized title+artist
   items.sort((a, b) => (b._score || 0) - (a._score || 0));
   const seen = new Set();
   const out = [];
@@ -471,12 +617,25 @@ function dedupeAndRank(items, limit) {
     const k = it._norm || normKey(it.title, it.sub);
     if (seen.has(k)) continue;
     seen.add(k);
-    // strip internal fields
     const { _score, _norm, ...cleanItem } = it;
     out.push(cleanItem);
     if (out.length >= limit) break;
   }
   return out;
+}
+
+function relevanceBoost(q, title, artist) {
+  const nq = (q || "").toLowerCase();
+  const nt = (title || "").toLowerCase();
+  const na = (artist || "").toLowerCase();
+  let b = 0;
+  if (nt === nq || na === nq) b += 5;
+  else if (nt.startsWith(nq) || na.startsWith(nq)) b += 3;
+  else if (nt.includes(nq) || na.includes(nq)) b += 1;
+  // multi-word: if all words appear
+  const words = nq.split(/\s+/).filter(Boolean);
+  if (words.length > 1 && words.every((w) => nt.includes(w) || na.includes(w))) b += 2;
+  return b;
 }
 
 function normKey(title, artist) {
@@ -492,8 +651,10 @@ function clean(s) {
 
 function artwork(url, size) {
   if (!url) return "";
-  // iTunes artworkUrl100 → replace with larger size
-  return url.replace(/\/\d+x\d+bb/, `/${size}x${size}bb`).replace(/100x100/, `${size}x${size}`);
+  return url
+    .replace(/\/\d+x\d+bb/, `/${size}x${size}bb`)
+    .replace(/100x100/, `${size}x${size}`)
+    .replace(/60x60/, `${size}x${size}`);
 }
 
 function formatDuration(sec) {
